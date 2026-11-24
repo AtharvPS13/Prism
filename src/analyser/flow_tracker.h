@@ -50,11 +50,11 @@ public:
     // print a summary of all flows to terminal
     void printSummary() const;
 
-private:
-    std::unordered_map<std::string, FlowStats> flows;
-
     // build a unique key for this flow from its 5-tuple
-    std::string makeFlowKey(const std::string& src_ip,
+    static std::string makeFlowKey(const std::string& src_ip,
                             const std::string& dst_ip,
                             int src_port, int dst_port);
+
+private:
+    std::unordered_map<std::string, FlowStats> flows;
 };

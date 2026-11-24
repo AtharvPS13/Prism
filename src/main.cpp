@@ -19,23 +19,8 @@
 FlowTracker       tracker;
 TrafficClassifier classifier;
 TopologyInferrer  topology;
-TCPStateTracker   tcp_tracker;   // NEW — TCP congestion state machine
+TCPStateTracker   tcp_tracker;
 EventRecorder     recorder;
-
-// ─── flow key helper (same logic used everywhere) ────────────────────────────
-
-static std::string makeFlowKey(const std::string& src_ip, int src_port,
-                                const std::string& dst_ip, int dst_port)
-{
-    if (src_ip < dst_ip)
-        return src_ip + ":" + std::to_string(src_port) +
-               "<->" + dst_ip + ":" + std::to_string(dst_port);
-    else
-        return dst_ip + ":" + std::to_string(dst_port) +
-               "<->" + src_ip + ":" + std::to_string(src_port);
-}
-
-// ─── per-packet callback ──────────────────────────────────────────────────────
 
 void onPacket(const PacketInfo& pkt) {
     if (pkt.protocol != "TCP") return;
@@ -51,7 +36,7 @@ void onPacket(const PacketInfo& pkt) {
     );
 
     const std::string flow_key =
-        makeFlowKey(pkt.src_ip, pkt.src_port, pkt.dst_ip, pkt.dst_port);
+        FlowTracker::makeFlowKey(pkt.src_ip, pkt.dst_ip, pkt.src_port, pkt.dst_port);
 
     classifier.updateProfile(
         flow_key, pkt.src_ip, pkt.src_ip,
@@ -184,7 +169,7 @@ int main(int argc, char* argv[]) {
     printFairnessReport(report);
     classifier.printClassifications();
     topology.printTopology();
-    tcp_tracker.printSummary();   // NEW — print TCP state summary
+    tcp_tracker.printSummary();
 
     std::cout << "\nAnomalies recorded: " << recorder.anomalyCount() << "\n";
 
