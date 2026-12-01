@@ -8,6 +8,12 @@
 #include <sys/socket.h>
 #include <unistd.h>
 #include <ctime>
+#include <filesystem>
+#include <fstream>
+#include <algorithm>
+#include <regex>
+#include <vector>
+#include <cctype>
 
 static std::mutex  snapshot_mutex;
 static std::string latest_snapshot =
@@ -154,6 +160,45 @@ void updateSnapshot(const std::string& json) {
     latest_snapshot = json;
 }
 
+// The recorder writes to the monitor's working directory.
+static bool isCaptureName(const std::string& name) {
+    static const std::regex pattern(R"(anomaly_[0-9]{4}_[0-9]{2}_[0-9]{2}_[0-9]{2}_[0-9]{2}_[0-9]{2}[.]bin)");
+    return std::regex_match(name, pattern);
+}
+
+static std::string listCaptures() {
+    namespace fs = std::filesystem;
+    std::vector<std::string> names;
+    std::error_code error;
+    for (fs::directory_iterator it(".", error), end; !error && it != end; it.increment(error)) {
+        const auto name = it->path().filename().string();
+        std::error_code statusError;
+        if (isCaptureName(name) && fs::is_regular_file(it->symlink_status(statusError))) {
+            names.push_back(name);
+        }
+    }
+    std::sort(names.rbegin(), names.rend());
+    std::string result = "{\"captures\":[";
+    for (const auto& name : names) {
+        if (result.back() != '[') result += ',';
+        result += jsonStr(name);
+    }
+    return result + "]}";
+}
+
+static bool readCapture(const std::string& name, std::string& body) {
+    namespace fs = std::filesystem;
+    std::error_code error;
+    if (!isCaptureName(name) || !fs::is_regular_file(fs::symlink_status(name, error))) return false;
+
+    std::ifstream input(name, std::ios::binary | std::ios::ate);
+    const auto size = input.tellg();
+    if (size < 38 || size > 30000008) return false;
+    input.seekg(0);
+    body.resize(static_cast<size_t>(size));
+    return static_cast<bool>(input.read(body.data(), static_cast<std::streamsize>(size)));
+}
+
 static void serverLoop(int port) {
     int server_fd = socket(AF_INET, SOCK_STREAM, 0);
     if (server_fd < 0) return;
@@ -163,7 +208,7 @@ static void serverLoop(int port) {
 
     struct sockaddr_in addr{};
     addr.sin_family      = AF_INET;
-    addr.sin_addr.s_addr = INADDR_ANY;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     addr.sin_port        = htons(port);
 
     if (bind(server_fd, (struct sockaddr*)&addr, sizeof(addr)) < 0) return;
@@ -174,22 +219,66 @@ static void serverLoop(int port) {
         if (client_fd < 0) continue;
 
         char buf[1024] = {};
-        read(client_fd, buf, sizeof(buf) - 1);
+        if (read(client_fd, buf, sizeof(buf) - 1) <= 0) {
+            close(client_fd);
+            continue;
+        }
+
+        std::istringstream request(buf);
+        std::string method, path;
+        request >> method >> path;
 
         std::string body;
-        {
+        const bool captureRequest = path == "/captures" || path.rfind("/captures/", 0) == 0;
+        std::string origin;
+        std::string line;
+        std::getline(request, line);
+        while (std::getline(request, line) && line != "\r" && !line.empty()) {
+            const auto colon = line.find(':');
+            if (colon == std::string::npos) continue;
+            std::string key = line.substr(0, colon);
+            std::transform(key.begin(), key.end(), key.begin(), [](unsigned char c) { return std::tolower(c); });
+            if (key == "origin") {
+                std::istringstream value(line.substr(colon + 1));
+                value >> origin;
+                break;
+            }
+        }
+        const bool localOrigin = origin == "http://localhost:3000" || origin == "http://127.0.0.1:3000";
+        std::string status = "200 OK";
+        std::string contentType = "application/json";
+        const std::string capturePrefix = "/captures/";
+        if (captureRequest && !origin.empty() && !localOrigin) {
+            status = "403 Forbidden";
+            body = "{\"error\":\"Capture access is local\"}";
+        } else if (method == "GET" && path == "/captures") {
+            body = listCaptures();
+        } else if (method == "GET" && path.rfind(capturePrefix, 0) == 0) {
+            if (readCapture(path.substr(capturePrefix.size()), body)) {
+                contentType = "application/octet-stream";
+            } else {
+                status = "404 Not Found";
+                body = "{\"error\":\"Capture unavailable\"}";
+            }
+        } else {
             std::lock_guard<std::mutex> lock(snapshot_mutex);
             body = latest_snapshot;
         }
 
         std::string response =
-            "HTTP/1.1 200 OK\r\n"
-            "Content-Type: application/json\r\n"
-            "Access-Control-Allow-Origin: *\r\n"
-            "Content-Length: " + std::to_string(body.size()) + "\r\n"
+            "HTTP/1.1 " + status + "\r\n"
+            "Content-Type: " + contentType + "\r\n"
+            + (captureRequest ? (localOrigin ? "Access-Control-Allow-Origin: " + origin + "\r\nVary: Origin\r\n" : "")
+                              : "Access-Control-Allow-Origin: *\r\n")
+            + "Content-Length: " + std::to_string(body.size()) + "\r\n"
             "\r\n" + body;
 
-        write(client_fd, response.c_str(), response.size());
+        size_t sent = 0;
+        while (sent < response.size()) {
+            const auto written = send(client_fd, response.data() + sent, response.size() - sent, MSG_NOSIGNAL);
+            if (written <= 0) break;
+            sent += static_cast<size_t>(written);
+        }
         close(client_fd);
     }
 }

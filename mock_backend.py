@@ -414,6 +414,15 @@ class Handler(BaseHTTPRequestHandler):
                 "events":r["events"],"duration":r["duration"],
                 "max_rtt":round(r["max_rtt"]),"saved_at":r["saved_at"],
             } for r in RECORDINGS]})
+        elif path == "/captures":
+            self._json({"captures": []})
+        elif path.startswith("/anomalies/"):
+            recording_id = path[len("/anomalies/"):]
+            recording = next((r for r in RECORDINGS if r["id"] == recording_id), None)
+            if recording is None:
+                self._json({"error": "Recording not found"}, 404)
+                return
+            self._json({"frames": recording["_seq"]})
         else:
             self._json(current_snapshot())
 
