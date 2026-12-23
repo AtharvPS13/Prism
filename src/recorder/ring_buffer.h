@@ -1,7 +1,7 @@
 #pragma once
 #include <atomic>
 #include <cstdint>
-#include <cstring>
+#include <memory>
 
 // one event stored in the ring buffer
 // exactly 30 bytes — fixed size is critical for the binary file format
@@ -29,37 +29,33 @@ enum EventType : uint8_t {
 // 200000 events × 30 bytes = 6MB RAM
 constexpr uint64_t RING_BUFFER_SIZE = 200000;
 
+static_assert(sizeof(NetworkEvent) == 30, "Recording format changed");
+static_assert(sizeof(NetworkEvent) * RING_BUFFER_SIZE == 6000000);
+static_assert(std::atomic<uint64_t>::is_always_lock_free);
+static_assert(std::atomic<uint16_t>::is_always_lock_free);
+
+// Single producer, single consumer. An overrun discards the oldest events.
 class RingBuffer {
 public:
-    RingBuffer();
-
-    // called by capture thread — writes one event
-    // never blocks — if full, overwrites oldest event
     void write(const NetworkEvent& event);
-
-    // called by analyser thread — reads one event
-    // returns false if nothing to read
     bool read(NetworkEvent& out);
-
-    // how many unread events are currently in the buffer
     uint64_t available() const;
-
-    // copy the last N events into dst array (for anomaly dump)
-    // returns how many events were actually copied
     uint64_t getLastN(NetworkEvent* dst, uint64_t n) const;
-
-    // total events written since start (never resets)
     uint64_t totalWritten() const;
 
 private:
-    // the actual circular array — 6MB on the stack would overflow
-    // so we heap-allocate it once in the constructor
-    NetworkEvent* slots;
+    // Atomic words keep an overlapping read/write data-race free, even if
+    // the producer laps the reader. No padding or per-slot counters.
+    static constexpr size_t WORDS = sizeof(NetworkEvent) / sizeof(uint16_t);
+    struct Slot { std::atomic<uint16_t> words[WORDS]; };
+    static_assert(sizeof(Slot) == sizeof(NetworkEvent));
+    std::unique_ptr<Slot[]> slots{new Slot[RING_BUFFER_SIZE]};
 
-    // two atomic integers — this is the ENTIRE thread-safety mechanism
-    // write_head: how many events have been written total
-    // read_head:  how many events have been consumed total
-    // both only ever increase — we use modulo to find actual slot
-    std::atomic<uint64_t> write_head;
-    std::atomic<uint64_t> read_head;
+    // Even = twice the published count. Odd = the next slot is being
+    // overwritten and no longer belongs to the previous generation.
+    std::atomic<uint64_t> sequence{0};
+    std::atomic<uint64_t> read_head{0};
+
+    static uint64_t oldest(uint64_t seq);
+    void copyEvent(uint64_t index, NetworkEvent& out) const;
 };

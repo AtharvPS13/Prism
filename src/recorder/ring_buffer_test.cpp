@@ -1,110 +1,80 @@
 #include "ring_buffer.h"
+#include <cstring>
 #include <iostream>
+#include <stdexcept>
 #include <thread>
-#include <cassert>
+#include <vector>
 
-// test 1: basic write and read
-void testBasic() {
-    RingBuffer rb;
-
-    NetworkEvent e;
-    e.timestamp  = 1.0;
-    e.event_type = EV_RTT;
-    e.metric     = 42.5;
-    strncpy(e.flow_key, "test_flow", 13);
-
-    rb.write(e);
-
-    NetworkEvent out;
-    bool ok = rb.read(out);
-
-    assert(ok);
-    assert(out.metric == 42.5);
-    assert(out.event_type == EV_RTT);
-    std::cout << "test 1 passed: basic write/read\n";
+static void require(bool ok) {
+    if (!ok) throw std::runtime_error("Ring buffer invariant failed");
 }
 
-// test 2: buffer wraps around correctly
-void testWrapAround() {
-    RingBuffer rb;
+static NetworkEvent event(uint64_t i) {
+    NetworkEvent e{double(i), EV_RTT, "test_flow", double(i) + 0.5};
+    return e;
+}
 
-    // write more than RING_BUFFER_SIZE events
-    // old ones should be overwritten silently
-    for (uint64_t i = 0; i < RING_BUFFER_SIZE + 100; i++) {
-        NetworkEvent e;
-        e.timestamp  = (double)i;
-        e.event_type = EV_RTT;
-        e.metric     = (double)i;
-        strncpy(e.flow_key, "wrap_test", 13);
-        rb.write(e);
+static void check(const NetworkEvent& actual, uint64_t i) {
+    auto expected = event(i);
+    require(std::memcmp(&actual, &expected, sizeof(expected)) == 0);
+}
+
+static void capacityAndWrap() {
+    RingBuffer rb;
+    NetworkEvent out{};
+    require(!rb.read(out) && rb.available() == 0);
+    for (uint64_t i = 0; i < RING_BUFFER_SIZE; ++i) rb.write(event(i));
+    require(rb.available() == RING_BUFFER_SIZE);
+    std::vector<NetworkEvent> snapshot(RING_BUFFER_SIZE);
+    require(rb.getLastN(snapshot.data(), RING_BUFFER_SIZE + 1) == RING_BUFFER_SIZE);
+    for (uint64_t i = 0; i < RING_BUFFER_SIZE; ++i) check(snapshot[i], i);
+
+    for (uint64_t i = 0; i < 100; ++i) rb.write(event(RING_BUFFER_SIZE + i));
+    require(rb.available() == RING_BUFFER_SIZE);
+    require(rb.totalWritten() == RING_BUFFER_SIZE + 100);
+    require(rb.getLastN(snapshot.data(), 150) == 150);
+    for (uint64_t i = 0; i < 150; ++i) check(snapshot[i], RING_BUFFER_SIZE - 50 + i);
+    for (uint64_t i = 100; i < RING_BUFFER_SIZE + 100; ++i) {
+        require(rb.read(out));
+        check(out, i);
     }
-
-    assert(rb.totalWritten() == RING_BUFFER_SIZE + 100);
-    std::cout << "test 2 passed: wrap around\n";
+    require(!rb.read(out) && rb.available() == 0);
+    std::cout << RING_BUFFER_SIZE << " events in "
+              << RING_BUFFER_SIZE * sizeof(NetworkEvent) << " bytes, wrap verified\n";
 }
 
-// test 3: two threads writing and reading simultaneously
-void testConcurrent() {
+static void concurrent(uint64_t count) {
     RingBuffer rb;
-    const int COUNT = 10000;
-    int read_count = 0;
-
-    // writer thread
-    std::thread writer([&]() {
-        for (int i = 0; i < COUNT; i++) {
-            NetworkEvent e;
-            e.timestamp  = (double)i;
-            e.event_type = EV_RTT;
-            e.metric     = (double)i;
-            strncpy(e.flow_key, "concurrent", 13);
-            rb.write(e);
-        }
+    std::atomic<bool> reading{false};
+    std::thread writer([&] {
+        rb.write(event(0));
+        while (!reading.load()) std::this_thread::yield();
+        for (uint64_t i = 1; i < count; ++i) rb.write(event(i));
     });
 
-    // reader thread
-    std::thread reader([&]() {
-        NetworkEvent out;
-        while (read_count < COUNT) {
-            if (rb.read(out)) read_count++;
+    uint64_t next = 0, consumed = 0;
+    NetworkEvent out{};
+    while (next < count) {
+        if (!rb.read(out)) {
+            std::this_thread::yield();
+            continue;
         }
-    });
-
+        const auto i = static_cast<uint64_t>(out.timestamp);
+        require(i >= next && i < count);
+        check(out, i);
+        if (count <= RING_BUFFER_SIZE) require(i == next);
+        ++consumed;
+        next = i + 1;
+        reading.store(true);
+    }
     writer.join();
-    reader.join();
-
-    assert(read_count == COUNT);
-    std::cout << "test 3 passed: concurrent write/read (" 
-              << COUNT << " events)\n";
-}
-
-// test 4: getLastN copies correct events
-void testGetLastN() {
-    RingBuffer rb;
-
-    for (int i = 0; i < 1000; i++) {
-        NetworkEvent e;
-        e.timestamp  = (double)i;
-        e.event_type = EV_RTT;
-        e.metric     = (double)i;
-        strncpy(e.flow_key, "lastn_test", 13);
-        rb.write(e);
-    }
-
-    NetworkEvent dst[100];
-    uint64_t got = rb.getLastN(dst, 100);
-
-    assert(got == 100);
-    // last event should have metric = 999
-    assert(dst[99].metric == 999.0);
-    std::cout << "test 4 passed: getLastN copies last 100 events correctly\n";
+    require(rb.available() == 0 && rb.totalWritten() == count);
+    std::cout << "Concurrent read/write: " << consumed << " of " << count
+              << " events read in order\n";
 }
 
 int main() {
-    std::cout << "=== Ring Buffer Tests ===\n";
-    testBasic();
-    testWrapAround();
-    testConcurrent();
-    testGetLastN();
-    std::cout << "=== All tests passed ===\n";
-    return 0;
+    capacityAndWrap();
+    concurrent(10000);
+    concurrent(3 * RING_BUFFER_SIZE);
 }

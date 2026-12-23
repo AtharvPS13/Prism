@@ -28,3 +28,7 @@ target_include_directories(network_monitor PRIVATE src)
 target_include_directories(ring_buffer_test PRIVATE src/recorder)
 target_link_libraries(network_monitor ${PCAP_LIB} pthread)
 target_link_libraries(ring_buffer_test pthread)
+
+enable_testing()
+add_test(NAME ring_buffer COMMAND ring_buffer_test)
+set_tests_properties(ring_buffer PROPERTIES TIMEOUT 30)
