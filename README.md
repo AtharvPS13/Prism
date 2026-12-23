@@ -8,7 +8,7 @@ The monitor reads existing traffic without sending probes or logging into the ro
 
 | View | What it shows |
 | --- | --- |
-| Latency | Round-trip time (RTT) samples from TCP handshakes, shown per connection and over time. |
+| Latency | Round-trip time (RTT) samples from TCP handshakes and acknowledged data, shown per connection and over time. |
 | Bandwidth fairness | Jain's fairness index across observed flows. The score approaches 1 when flows account for similar byte counts. Prism also shows the largest flow's share of those bytes. |
 | TCP connections | Endpoints, bytes, packets, average RTT, and an estimated traffic type. Search by address or port, filter by traffic type, and sort by RTT, bytes, or packets. |
 | TCP details | Estimated congestion state, loss signals, and a chart of bytes in flight. Open a connection row to inspect it. |
@@ -91,8 +91,8 @@ The capture callback updates the analysers for each TCP packet. During capture, 
 
 ## Reading the results
 
-- RTT samples depend on Prism seeing both sides of a TCP handshake. A flow can have traffic and still have no RTT measurement.
-- Fairness uses cumulative observed bytes per flow. The top share describes the busiest flow among the traffic Prism has observed.
+- Prism matches an opening SYN or data in the first observed direction with a returning ACK. It skips ambiguous retransmissions. Delayed ACKs can increase the estimate. A flow can have traffic and still have no RTT measurement.
+- The capture average is the total TCP frame size in bits divided by the time between the first and last TCP packets. Fairness uses cumulative observed bytes per flow. The top share describes the busiest flow among the traffic Prism has observed.
 - Bytes in flight are a proxy for the congestion window. Prism estimates congestion state from the packets it sees.
 - Bufferbloat flags are based on latency patterns. They are a starting point for investigating congestion.
 - Native recordings store event timestamps and selected metrics. A recording may have no RTT or flow-share samples, and some recorded flow keys are shortened.
@@ -105,7 +105,7 @@ Run the dashboard tests from `dashboard/`:
 npm test -- --watchAll=false --runInBand
 ```
 
-After building the C++ project, run `./build/ring_buffer_test` from the repository root.
+After building the C++ project, run `ctest --test-dir build -V`. The tests check TCP sequence wraparound, cumulative and duplicate ACKs, retransmissions, and timeouts. The single-producer, single-consumer ring holds 200,000 packed 30-byte events in 6,000,000 bytes of slot storage, plus fixed bookkeeping. Tests verify every slot, 10,000 ordered concurrent transfers, and a 600,000-write stress run where a slow reader may skip overwritten events.
 
 ## License
 

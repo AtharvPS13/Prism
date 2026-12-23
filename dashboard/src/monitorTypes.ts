@@ -25,6 +25,7 @@ export interface Host {
 
 export interface Snapshot {
   timestamp: number; fairness_index: number;
+  avg_bps?: number | null;
   total_flows: number; worst_hog: string; hog_percent: number;
   flows: Flow[]; hosts: Host[];
   replay?: boolean; anomaly_active?: boolean;

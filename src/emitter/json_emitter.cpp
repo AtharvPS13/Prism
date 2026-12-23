@@ -53,6 +53,19 @@ std::string buildJson(
     j << "  \"worst_hog\": "      << jsonStr(report.worst_hog)<< ",\n";
     j << "  \"hog_percent\": "    << report.hog_percent        << ",\n";
 
+    // Count all observed TCP frame bytes over the same capture interval.
+    double first = 0, last = 0;
+    uint64_t bytes = 0;
+    for (const auto& [key, flow] : flows) {
+        if (!bytes || flow.first_seen < first) first = flow.first_seen;
+        last = std::max(last, flow.last_seen);
+        bytes += flow.total_bytes;
+    }
+    j << "  \"avg_bps\": ";
+    if (last > first) j << bytes * 8.0 / (last - first);
+    else j << "null";
+    j << ",\n";
+
     // ── flows ──────────────────────────────────────────────────────────────
     j << "  \"flows\": [\n";
     bool first_flow = true;
@@ -60,6 +73,7 @@ std::string buildJson(
         if (!first_flow) j << ",\n";
         first_flow = false;
 
+        j << std::setprecision(3);
         ClassificationResult cls = classifier.classify(key);
 
         // look up TCP state for this flow (may be null if not yet tracked)
@@ -73,6 +87,7 @@ std::string buildJson(
         j << "      \"dst_port\": "     << flow.dst_port          << ",\n";
         j << "      \"bytes\": "        << flow.total_bytes       << ",\n";
         j << "      \"packets\": "      << flow.packet_count      << ",\n";
+        j << "      \"rtt_samples\": " << flow.rtt_samples << ",\n";
         j << "      \"avg_rtt_ms\": "
           << (flow.rtt_samples > 0 ? flow.avg_rtt : -1.0)        << ",\n";
         j << "      \"max_rtt_ms\": "

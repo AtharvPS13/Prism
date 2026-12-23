@@ -41,7 +41,9 @@ export default function LiveMonitor({ data, history, expandedFlow, setExpandedFl
         <Metric label="Worst average RTT" value={maxRtt > 0 ? fmtRtt(maxRtt) : "—"}
           color={rttColor(maxRtt)}
           detail={maxRtt === 0 ? "Awaiting an RTT sample" : maxRtt > 300 ? "Severe latency" : maxRtt > 100 ? "Elevated latency" : "Within dashboard threshold"} />
-        <Metric label="Tracked flows" value={data.total_flows} detail="TCP connections observed" />
+        <Metric label="Tracked flows" value={data.total_flows} detail={data.avg_bps == null
+          ? "TCP connections observed"
+          : (data.avg_bps >= 1e6 ? (data.avg_bps / 1e6).toFixed(2) + " Mbps" : (data.avg_bps / 1e3).toFixed(1) + " kbps") + " capture average"} />
         <Metric label="Top flow by bytes" value={`${(data.hog_percent ?? 0).toFixed(1)}%`}
           detail={data.worst_hog || "Awaiting traffic"} />
       </div>
