@@ -67,3 +67,8 @@ vcpkg_installed/
 # test output & cache
 Testing/
 .cache/
+
+# Local notes and newly generated recordings
+/dont_push_togithub/
+/anomaly_*.bin
+__pycache__/
