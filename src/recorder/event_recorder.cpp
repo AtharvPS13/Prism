@@ -28,11 +28,11 @@ void EventRecorder::record(
     double                timestamp)
 {
     // --- record RTT event ---
-    if (flow.rtt_samples > 0) {
+    if (flow.new_rtt) {
         NetworkEvent e;
         e.timestamp  = timestamp;
         e.event_type = EV_RTT;
-        e.metric     = flow.avg_rtt;
+        e.metric     = *flow.new_rtt;
         packFlowKey(flow_key, e.flow_key);
         buffer.write(e);
 
@@ -59,11 +59,11 @@ void EventRecorder::record(
     }
 
     // --- record bufferbloat event if detected ---
-    if (flow.bufferbloat) {
+    if (flow.new_rtt && flow.bufferbloat) {
         NetworkEvent e;
         e.timestamp  = timestamp;
         e.event_type = EV_BUFFERBLOAT;
-        e.metric     = flow.avg_rtt;
+        e.metric     = *flow.new_rtt;
         packFlowKey(flow_key, e.flow_key);
         buffer.write(e);
     }
@@ -83,14 +83,14 @@ void EventRecorder::record(
     std::string reason;
 
     // check 1: RTT spike — current RTT > 5x baseline
-    if (flow.rtt_samples > 0 &&
+    if (flow.new_rtt &&
         baseline_rtt.count(flow_key) &&
         baseline_rtt[flow_key] > 0)
     {
-        double spike_ratio = flow.avg_rtt / baseline_rtt[flow_key];
+        double spike_ratio = *flow.new_rtt / baseline_rtt[flow_key];
         if (spike_ratio > RTT_SPIKE_MULTIPLIER) {
             anomaly = true;
-            reason  = "RTT spike: " + std::to_string((int)flow.avg_rtt)
+            reason  = "RTT spike: " + std::to_string((int)*flow.new_rtt)
                     + "ms (baseline: "
                     + std::to_string((int)baseline_rtt[flow_key]) + "ms)";
         }
@@ -104,7 +104,7 @@ void EventRecorder::record(
     }
 
     // check 3: bufferbloat detected
-    if (flow.bufferbloat) {
+    if (flow.new_rtt && flow.bufferbloat) {
         anomaly = true;
         reason  = "Bufferbloat on flow " + flow_key;
     }
@@ -120,7 +120,7 @@ void EventRecorder::record(
         buffer.write(marker);
 
         std::cout << "\n[ANOMALY DETECTED] " << reason
-                  << " — saving last 60s to disk...\n";
+                  << " — saving recent events to disk...\n";
 
         saveAnomaly(timestamp);
         last_anomaly_time = timestamp;

@@ -3,21 +3,9 @@
 #include <unordered_map>
 #include <vector>
 #include <cstdint>
-#include <cmath>
+#include "capture/packet_capture.h"
 
-// ─────────────────────────────────────────────────────────────────────────────
-// TCP Congestion State Machine
-//
-// Reconstructs TCP's internal congestion control state from passive packet
-// observation — no kernel modification, no active probing.
-//
-// The four states TCP moves through during a connection:
-//   SLOW_START    : cwnd grows exponentially (doubles per RTT)
-//   CONG_AVOID    : cwnd grows linearly (+1 MSS per RTT)
-//   FAST_RECOVERY : 3 dup ACKs detected — cwnd halved, loss recovery
-//   TIMEOUT       : RTO fired — cwnd reset to 1 MSS, back to slow start
-// ─────────────────────────────────────────────────────────────────────────────
-
+// Passive heuristics. A path observer cannot read the sender's actual cwnd.
 enum class TCPState : uint8_t {
     UNKNOWN,        // not enough data yet to determine state
     SLOW_START,     // exponential growth
@@ -42,18 +30,18 @@ struct CwndPoint {
 
 // ─── per-flow state machine ───────────────────────────────────────────────────
 
+struct SendWindow {
+    bool initialized = false;
+    uint32_t next = 0;
+    uint32_t unacked = 0;
+    int duplicate_acks = 0;
+    uint32_t inFlight() const { return next - unacked; }
+};
+
 struct TCPFlowState {
-    TCPState state          = TCPState::UNKNOWN;
-    std::string sender_ip;  // which IP is the TCP sender (client side)
-
-    // ── sequence number tracking (forward direction: sender → receiver) ──
-    uint32_t snd_nxt        = 0;    // highest seq+payload seen going forward
-    bool     snd_initialized = false;
-
-    // ── ACK tracking (backward direction: receiver → sender) ────────────
-    uint32_t snd_una        = 0;    // highest ACK number seen (unacknowledged up to here)
-    uint32_t prev_ack       = 0;    // previous ACK value (for dup ACK detection)
-    int      dup_ack_count  = 0;    // consecutive duplicate ACKs seen
+    TCPState state = TCPState::UNKNOWN;
+    SendWindow directions[2];
+    int recovering = -1;
 
     // ── congestion window estimate ───────────────────────────────────────
     double   bytes_in_flight = 0.0; // estimated cwnd = snd_nxt - snd_una
@@ -82,18 +70,7 @@ struct TCPFlowState {
 
 class TCPStateTracker {
 public:
-    // Call this for every TCP packet from onPacket().
-    // src_ip/dst_ip are the ORIGINAL packet direction (not normalized).
-    void update(
-        const std::string& flow_key,  // normalized key (same as FlowTracker)
-        const std::string& src_ip,    // who sent this packet
-        uint32_t           seq_num,
-        uint32_t           ack_num,
-        bool               is_syn,
-        bool               is_ack,
-        int                size_bytes, // total packet size
-        double             timestamp
-    );
+    void update(const std::string& key, const PacketInfo& packet, bool forward);
 
     // get state for one flow (returns nullptr if not found)
     const TCPFlowState* getState(const std::string& flow_key) const;
@@ -124,7 +101,5 @@ private:
     static constexpr double RTO_TIMEOUT_S      = 3.0;  // seconds gap = timeout
     static constexpr double RTO_MAX_GAP_S      = 30.0; // ignore gaps > 30s (sparse pcap)
     static constexpr int    MAX_HISTORY        = 80;   // max sawtooth chart points
-    static constexpr double MIN_BIF_CHANGE     = 512.0; // min bytes change to record
-    static constexpr double MSS                = 1460.0; // max segment size
-    static constexpr int    IP_TCP_HEADER_SIZE = 40;   // rough header overhead
+    static constexpr double MSS = 1460.0;
 };

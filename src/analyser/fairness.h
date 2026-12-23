@@ -7,7 +7,7 @@
 struct FairnessReport {
     double index;           // Jain's index 0.0 to 1.0
     std::string worst_hog;  // flow key of the biggest bandwidth hog
-    long   hog_bytes;       // how many bytes that hog used
+    uint64_t hog_bytes;       // how many bytes that hog used
     int    total_flows;     // how many flows analysed
     double hog_percent;     // what % of total bandwidth the hog took
 };

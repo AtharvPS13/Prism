@@ -18,7 +18,7 @@ FairnessReport computeFairness(
     // we only count flows that actually transferred data
     double sum_x  = 0.0;  // sum of all bytes
     double sum_x2 = 0.0;  // sum of bytes squared
-    long   total_bytes = 0;
+    uint64_t total_bytes = 0;
 
     for (const auto& [key, flow] : flows) {
         if (flow.total_bytes <= 0) continue;

@@ -5,8 +5,7 @@
 
 void TrafficClassifier::updateProfile(
     const std::string& flow_key,
-    const std::string& src_ip,
-    const std::string& flow_src_ip,
+    bool is_forward,
     int    size_bytes,
     double timestamp)
 {
@@ -19,8 +18,6 @@ void TrafficClassifier::updateProfile(
     if (size_bytes > p.max_packet_size) p.max_packet_size = size_bytes;
 
     // track direction — is this packet going client→server or server→client?
-    // we determine direction by comparing current src_ip to the flow's original src
-    bool is_forward = (src_ip == flow_src_ip);
     if (is_forward) {
         p.forward_bytes   += size_bytes;
         p.forward_packets += 1;

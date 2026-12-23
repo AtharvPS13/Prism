@@ -10,92 +10,62 @@ std::string FlowTracker::makeFlowKey(const std::string& src_ip,
                                       const std::string& dst_ip,
                                       int src_port, int dst_port)
 {
-    // always put the lexicographically smaller IP first
-    // so "192.168.1.1:80 <-> 10.0.0.1:5000" and
-    //    "10.0.0.1:5000 <-> 192.168.1.1:80" get the same key
-    if (src_ip < dst_ip)
+    if (src_ip < dst_ip || (src_ip == dst_ip && src_port < dst_port))
         return src_ip + ":" + std::to_string(src_port) +
                "<->" + dst_ip + ":" + std::to_string(dst_port);
-    else
-        return dst_ip + ":" + std::to_string(dst_port) +
-               "<->" + src_ip + ":" + std::to_string(src_port);
+    return dst_ip + ":" + std::to_string(dst_port) +
+           "<->" + src_ip + ":" + std::to_string(src_port);
 }
 
-void FlowTracker::processPacket(
-    const std::string& src_ip,
-    const std::string& dst_ip,
-    int src_port,
-    int dst_port,
-    int protocol,
-    uint32_t seq_num,
-    uint32_t ack_num,
-    bool is_syn,
-    bool is_ack,
-    int size_bytes,
-    double timestamp)
-{
-    // Step 1: find or create the flow entry for this packet
-    std::string key = makeFlowKey(src_ip, dst_ip, src_port, dst_port);
-    FlowStats& flow = flows[key]; // creates new entry if key doesn't exist
+// Compare TCP sequence numbers across the 32-bit wrap boundary.
+static bool before(uint32_t a, uint32_t b) {
+    return static_cast<int32_t>(a - b) < 0;
+}
 
-    // Step 2: initialise flow info on first packet
-    if (flow.packet_count == 0) {
-        flow.src_ip   = src_ip;
-        flow.dst_ip   = dst_ip;
-        flow.src_port = src_port;
-        flow.dst_port = dst_port;
+const FlowStats& FlowTracker::processPacket(const std::string& key, const PacketInfo& p) {
+    auto& flow = flows[key];
+    if (!flow.packet_count) {
+        flow.src_ip = p.src_ip;
+        flow.dst_ip = p.dst_ip;
+        flow.src_port = p.src_port;
+        flow.dst_port = p.dst_port;
+        flow.first_seen = p.timestamp;
     }
+    flow.last_seen = p.timestamp;
+    flow.total_bytes += p.size_bytes;
+    ++flow.packet_count;
+    flow.new_rtt.reset();
 
-    // Step 3: update basic stats
-    flow.total_bytes  += size_bytes;
-    flow.packet_count += 1;
+    // Keep one outstanding probe in the original direction. Mixing in
+    // local ACK delays for downloads would distort a client's RTT.
+    auto& pending = flow.pending;
+    if (p.is_rst || (pending && p.timestamp - pending->timestamp >= 10))
+        pending.reset();
+    if (p.is_rst) return flow;
 
-    // Step 4: RTT measurement
-    // when we see a SYN (new connection starting), record it as pending
-    // we're waiting for the ACK that matches this sequence number
-    if (is_syn && !is_ack) {
-        PendingPacket p;
-        p.seq_num   = seq_num;
-        p.timestamp = timestamp;
-        flow.pending.push_back(p);
-    }
-
-    // when we see an ACK, try to match it to a pending SYN
-    // ack_num in TCP means "I received everything up to this seq number"
-    // so we look for a pending packet whose seq_num matches ack_num - 1
-    if (is_ack && !flow.pending.empty()) {
-        for (auto it = flow.pending.begin(); it != flow.pending.end(); ++it) {
-            if (it->seq_num + 1 == ack_num) {
-                // found the match — calculate RTT in milliseconds
-                double rtt_ms = (timestamp - it->timestamp) * 1000.0;
-
-                // only count realistic RTT values
-                // negative = clock issue, >10000ms = stale entry
-                if (rtt_ms > 0 && rtt_ms < 10000) {
-                    flow.rtt_samples++;
-
-                    // running average: avg = avg + (new - avg) / count
-                    // this is called Welford's online algorithm
-                    // we use it because we don't store all RTT values
-                    flow.avg_rtt += (rtt_ms - flow.avg_rtt) / flow.rtt_samples;
-
-                    // track worst RTT seen
-                    if (rtt_ms > flow.max_rtt)
-                        flow.max_rtt = rtt_ms;
-
-                    // bufferbloat detection:
-                    // if current RTT is more than 3x the average
-                    // the buffer is filling up — this is the bufferbloat signature
-                    if (flow.rtt_samples > 3 && rtt_ms > 3.0 * flow.avg_rtt)
-                        flow.bufferbloat = true;
-                }
-
-                // remove this pending entry — it's been matched
-                flow.pending.erase(it);
-                break;
-            }
+    if (flow.forward(p) && (p.is_syn || p.payload_bytes)) {
+        const uint32_t end = p.seq_num + p.payload_bytes + p.is_syn + p.is_fin;
+        const bool overlap = flow.highest_end && before(p.seq_num, *flow.highest_end);
+        if (overlap && pending && before(p.seq_num, pending->end) &&
+            before(pending->seq, end)) {
+            // A retransmission makes the ACK's send time ambiguous.
+            pending.reset();
+        }
+        if (!overlap && !pending) pending = PendingPacket{p.seq_num, end, p.timestamp};
+        if (!flow.highest_end || before(*flow.highest_end, end)) flow.highest_end = end;
+    } else if (!flow.forward(p) && p.is_ack && pending &&
+               !before(p.ack_num, pending->end) &&
+               !before(*flow.highest_end, p.ack_num)) {
+        const double ms = (p.timestamp - pending->timestamp) * 1000.0;
+        pending.reset();
+        if (ms > 0 && ms < 10000) {
+            flow.new_rtt = ms;
+            flow.bufferbloat = flow.rtt_samples >= 3 && ms > 3 * flow.avg_rtt;
+            flow.avg_rtt += (ms - flow.avg_rtt) / ++flow.rtt_samples;
+            if (ms > flow.max_rtt) flow.max_rtt = ms;
         }
     }
+    return flow;
 }
 
 const std::unordered_map<std::string, FlowStats>& FlowTracker::getFlows() const

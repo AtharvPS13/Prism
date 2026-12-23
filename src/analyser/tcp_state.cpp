@@ -34,7 +34,7 @@ void TCPStateTracker::transitionTo(
     if (fs.state == next) return;
 
     // accumulate time spent in the current state before leaving it
-    if (fs.state_entry_time > 0.0 && timestamp > fs.state_entry_time) {
+    if (timestamp > fs.state_entry_time) {
         double dur = timestamp - fs.state_entry_time;
         switch (fs.state) {
             case TCPState::SLOW_START:    fs.time_slow_start    += dur; break;
@@ -57,7 +57,7 @@ void TCPStateTracker::recordHistory(TCPFlowState& fs, double timestamp)
         const CwndPoint& last = fs.history.back();
         double bif_delta = std::abs(fs.bytes_in_flight - last.bytes_in_flight);
         // only record if bytes_in_flight changed enough OR state changed
-        if (bif_delta < MIN_BIF_CHANGE && fs.state == last.state) return;
+        if (bif_delta == 0 && fs.state == last.state) return;
     }
 
     // cap history — erase oldest point (O(n) but fine for 80 elements)
@@ -70,138 +70,75 @@ void TCPStateTracker::recordHistory(TCPFlowState& fs, double timestamp)
 
 // ─── main update function ─────────────────────────────────────────────────────
 
-void TCPStateTracker::update(
-    const std::string& flow_key,
-    const std::string& src_ip,
-    uint32_t           seq_num,
-    uint32_t           ack_num,
-    bool               is_syn,
-    bool               is_ack,
-    int                size_bytes,
-    double             timestamp)
-{
-    TCPFlowState& fs = states[flow_key];
+void TCPStateTracker::update(const std::string& key, const PacketInfo& p, bool forward) {
+    auto& flow = states[key];
+    const double now = p.timestamp;
+    if (flow.state == TCPState::UNKNOWN) {
+        flow.flow_start_time = now;
+        flow.last_packet_time = now;
+        transitionTo(flow, TCPState::SLOW_START, now);
+    }
+    const int sender = forward ? 0 : 1;
+    const int peer = 1 - sender;
+    auto& tx = flow.directions[sender];
+    auto& rx = flow.directions[peer];
+    const double gap = now - flow.last_packet_time;
+    flow.last_packet_time = now;
 
-    // ── first packet for this flow ────────────────────────────────────────
-    if (fs.flow_start_time == 0.0) {
-        fs.flow_start_time  = timestamp;
-        fs.state_entry_time = timestamp;
-        fs.last_packet_time = timestamp;
+    if (p.is_rst) {
+        flow.directions[0] = flow.directions[1] = {};
+        flow.bytes_in_flight = 0;
+        recordHistory(flow, now);
+        return;
     }
 
-    // ── establish sender_ip from the first SYN (most reliable) ───────────
-    // SYN without ACK = opening a new connection = this src is the client/sender
-    if (is_syn && !is_ack && fs.sender_ip.empty()) {
-        fs.sender_ip = src_ip;
-        transitionTo(fs, TCPState::SLOW_START, timestamp);
-    }
-
-    // fallback: if no SYN captured, treat first packet's src as sender
-    if (fs.sender_ip.empty()) {
-        fs.sender_ip = src_ip;
-        transitionTo(fs, TCPState::SLOW_START, timestamp);
-    }
-
-    // ── timeout detection ─────────────────────────────────────────────────
-    // if a long gap occurs between packets, the RTO likely fired
-    if (fs.last_packet_time > 0.0 && fs.state != TCPState::UNKNOWN) {
-        double gap = timestamp - fs.last_packet_time;
-        // RTO_MAX_GAP_S: ignore long gaps from sparse pcap files
-        if (gap > RTO_TIMEOUT_S && gap < RTO_MAX_GAP_S) {
-            fs.ssthresh        = std::max(fs.bytes_in_flight / 2.0, 2.0 * MSS);
-            fs.bytes_in_flight = MSS;   // cwnd reset to 1 MSS on timeout
-            transitionTo(fs, TCPState::SLOW_START, timestamp);
-            fs.timeouts_count++;
-            fs.dup_ack_count = 0;
-            recordHistory(fs, timestamp);
-        }
-    }
-    fs.last_packet_time = timestamp;
-
-    // ── direction ─────────────────────────────────────────────────────────
-    bool is_forward = (src_ip == fs.sender_ip);
-
-    // approximate payload size — subtract IP+TCP header overhead
-    // this gives a rough estimate; not perfect but good enough for cwnd inference
-    int payload = size_bytes - IP_TCP_HEADER_SIZE;
-    if (payload < 0) payload = 0;
-
-    // ── FORWARD direction: data packets (sender → receiver) ──────────────
-    if (is_forward && payload > 0) {
-
-        uint32_t pkt_end = seq_num + static_cast<uint32_t>(payload);
-
-        if (!fs.snd_initialized) {
-            // first data packet — initialize snd_nxt
-            fs.snd_nxt        = pkt_end;
-            fs.snd_initialized = true;
-
-        } else if (seqDiff(pkt_end, fs.snd_nxt) > 0) {
-            // new data — advance the send window
-            fs.snd_nxt = pkt_end;
-
-        } else if (payload > 0) {
-            // seq_num is behind snd_nxt — this is a retransmission
-            fs.retransmissions++;
-        }
-
-        // update bytes-in-flight estimate whenever snd_una is known
-        if (fs.snd_initialized && fs.snd_una > 0) {
-            int32_t bif = seqDiff(fs.snd_nxt, fs.snd_una);
-            fs.bytes_in_flight = (bif > 0) ? static_cast<double>(bif) : 0.0;
+    // An ACK refers to the opposite sequence space, even when this packet
+    // carries data of its own. Ignore stale ACKs and unobserved ranges.
+    if (p.is_ack && rx.initialized) {
+        const auto advance = seqDiff(p.ack_num, rx.unacked);
+        if (advance > 0 && seqDiff(p.ack_num, rx.next) <= 0) {
+            rx.unacked = p.ack_num;
+            rx.duplicate_acks = 0;
+            if (flow.recovering == peer) {
+                transitionTo(flow, flow.state == TCPState::TIMEOUT
+                    ? TCPState::SLOW_START : TCPState::CONG_AVOID, now);
+                flow.recovering = -1;
+            }
+        } else if (advance == 0 && rx.inFlight() && !p.payload_bytes &&
+                   !p.is_syn && !p.is_fin && ++rx.duplicate_acks == DUP_ACK_THRESHOLD) {
+            flow.ssthresh = std::max(rx.inFlight() / 2.0, 2 * MSS);
+            flow.recovering = peer;
+            ++flow.fast_recoveries;
+            transitionTo(flow, TCPState::FAST_RECOVERY, now);
         }
     }
 
-    // ── BACKWARD direction: ACK packets (receiver → sender) ──────────────
-    else if (!is_forward && is_ack && !is_syn) {
-
-        if (ack_num == fs.prev_ack && fs.prev_ack > 0) {
-            // ── duplicate ACK ─────────────────────────────────────────────
-            fs.dup_ack_count++;
-
-            if (fs.dup_ack_count == DUP_ACK_THRESHOLD) {
-                // 3 dup ACKs = TCP infers packet loss without waiting for RTO
-                // halve ssthresh, enter fast recovery
-                fs.ssthresh = std::max(fs.bytes_in_flight / 2.0, 2.0 * MSS);
-                transitionTo(fs, TCPState::FAST_RECOVERY, timestamp);
-                fs.fast_recoveries++;
-                recordHistory(fs, timestamp);
-            }
-
-        } else if (seqDiff(ack_num, fs.snd_una) > 0 || fs.snd_una == 0) {
-            // ── new ACK: receiver confirmed new data ──────────────────────
-
-            // exit fast recovery on the first new ACK (all holes filled)
-            if (fs.state == TCPState::FAST_RECOVERY) {
-                // cwnd set to ssthresh after fast recovery (RFC 5681)
-                fs.bytes_in_flight = fs.ssthresh;
-                transitionTo(fs, TCPState::CONG_AVOID, timestamp);
-            }
-
-            fs.dup_ack_count = 0;
-            fs.prev_ack      = ack_num;
-            fs.snd_una       = ack_num;
-
-            // recompute bytes in flight with updated snd_una
-            if (fs.snd_initialized) {
-                int32_t bif = seqDiff(fs.snd_nxt, fs.snd_una);
-                fs.bytes_in_flight = (bif > 0) ? static_cast<double>(bif) : 0.0;
-            }
-
-            // slow start → congestion avoidance transition
-            // happens when cwnd reaches or exceeds ssthresh
-            if (fs.state == TCPState::SLOW_START &&
-                fs.bytes_in_flight >= fs.ssthresh)
-            {
-                transitionTo(fs, TCPState::CONG_AVOID, timestamp);
+    if (p.payload_bytes) {
+        const uint32_t start = p.seq_num + p.is_syn;
+        const uint32_t end = start + p.payload_bytes;
+        if (!tx.initialized) {
+            tx.initialized = true;
+            tx.unacked = start;
+            tx.next = end;
+        } else if (seqDiff(end, tx.next) > 0) {
+            tx.next = end;
+        } else if (seqDiff(end, tx.unacked) > 0) {
+            ++flow.retransmissions;
+            // A quiet connection alone is not evidence of a timeout.
+            if (gap > RTO_TIMEOUT_S && gap < RTO_MAX_GAP_S) {
+                flow.ssthresh = std::max(tx.inFlight() / 2.0, 2 * MSS);
+                tx.duplicate_acks = 0;
+                flow.recovering = sender;
+                ++flow.timeouts_count;
+                transitionTo(flow, TCPState::TIMEOUT, now);
             }
         }
     }
-
-    // ── record sawtooth history for chart ─────────────────────────────────
-    if (fs.state != TCPState::UNKNOWN) {
-        recordHistory(fs, timestamp);
-    }
+    flow.bytes_in_flight = double(tx.inFlight()) + rx.inFlight();
+    if (flow.state == TCPState::SLOW_START &&
+        std::max(tx.inFlight(), rx.inFlight()) >= flow.ssthresh)
+        transitionTo(flow, TCPState::CONG_AVOID, now);
+    recordHistory(flow, now);
 }
 
 // ─── accessors ────────────────────────────────────────────────────────────────

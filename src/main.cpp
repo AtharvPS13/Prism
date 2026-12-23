@@ -25,44 +25,16 @@ EventRecorder     recorder;
 void onPacket(const PacketInfo& pkt) {
     if (pkt.protocol != "TCP") return;
 
-    tracker.processPacket(
-        pkt.src_ip, pkt.dst_ip,
-        pkt.src_port, pkt.dst_port,
-        6,
-        pkt.seq_num, pkt.ack_num,
-        pkt.is_syn,  pkt.is_ack,
-        pkt.size_bytes,
-        pkt.timestamp
-    );
-
-    const std::string flow_key =
-        FlowTracker::makeFlowKey(pkt.src_ip, pkt.dst_ip, pkt.src_port, pkt.dst_port);
-
-    classifier.updateProfile(
-        flow_key, pkt.src_ip, pkt.src_ip,
-        pkt.size_bytes, pkt.timestamp);
-
+    const auto key = FlowTracker::makeFlowKey(
+        pkt.src_ip, pkt.dst_ip, pkt.src_port, pkt.dst_port);
+    const auto& flow = tracker.processPacket(key, pkt);
+    const bool forward = flow.forward(pkt);
+    classifier.updateProfile(key, forward, pkt.size_bytes, pkt.timestamp);
     topology.observePacket(pkt.src_ip, pkt.ttl);
+    tcp_tracker.update(key, pkt, forward);
 
-    // TCP congestion state machine — pass original direction info
-    tcp_tracker.update(
-        flow_key,
-        pkt.src_ip,     // original src (not normalized) for direction detection
-        pkt.seq_num,
-        pkt.ack_num,
-        pkt.is_syn,
-        pkt.is_ack,
-        pkt.size_bytes,
-        pkt.timestamp
-    );
-
-    FairnessReport report = computeFairness(tracker.getFlows());
-
-    const auto& flows = tracker.getFlows();
-    auto it = flows.find(flow_key);
-    if (it != flows.end()) {
-        recorder.record(flow_key, it->second, report, pkt.timestamp);
-    }
+    const auto report = computeFairness(tracker.getFlows());
+    recorder.record(key, flow, report, pkt.timestamp);
 
     // update dashboard every 10 packets to avoid flooding
     static int pkt_count = 0;

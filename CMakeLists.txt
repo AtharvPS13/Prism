@@ -32,3 +32,11 @@ target_link_libraries(ring_buffer_test pthread)
 enable_testing()
 add_test(NAME ring_buffer COMMAND ring_buffer_test)
 set_tests_properties(ring_buffer PROPERTIES TIMEOUT 30)
+
+add_executable(analysis_test
+    tests/analysis_test.cpp
+    src/analyser/flow_tracker.cpp
+    src/analyser/tcp_state.cpp
+)
+target_include_directories(analysis_test PRIVATE src)
+add_test(NAME tcp_analysis COMMAND analysis_test)

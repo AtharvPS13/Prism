@@ -51,8 +51,7 @@ public:
     // update profile for a flow with a new packet
     void updateProfile(
         const std::string& flow_key,
-        const std::string& src_ip,
-        const std::string& flow_src_ip, // original src of this flow
+        bool is_forward,
         int    size_bytes,
         double timestamp
     );
